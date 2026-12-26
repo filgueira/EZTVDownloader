@@ -4,8 +4,8 @@ Aplicação Windows (`.exe`) que acede a `https://eztvx.to`, pesquisa torrents d
 
 ## Executável
 
-O ficheiro pronto a usar encontra-se em:
-- `dist\EZTVDownloader.exe`
+O ficheiro pronto a usar é gerado na raiz do projeto:
+- `EZTVDownloader.exe`
 
 Pode copiar `EZTVDownloader.exe` para qualquer pasta — não precisa de Python instalado.
 
