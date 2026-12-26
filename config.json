@@ -1,0 +1,10 @@
+{
+  "dest_dir": "d:\\PARTILHA\\BiglyBT\\torrent_in",
+  "base_url": "https://eztvx.to",
+  "quality_filter": "Qualquer",
+  "open_filter": "",
+  "skip_downloaded": false,
+  "prefixes": [
+    "The Curse of Oak Island S14"
+  ]
+}
