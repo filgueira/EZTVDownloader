@@ -165,7 +165,6 @@ class EZTVDownloaderApp:
         self.busy = False
         self._ui_queue: queue.Queue = queue.Queue()
 
-        self.var_base_url = tk.StringVar(value=self.config.base_url)
         self.var_dest_dir = tk.StringVar(value=self.config.dest_dir)
         self.var_prefix_input = tk.StringVar(
             value=self.config.prefixes[0] if self.config.prefixes else "The Curse of Oak Island S14"
@@ -183,7 +182,7 @@ class EZTVDownloaderApp:
         self.var_open_filter.trace_add("write", lambda *_: self._apply_live_filters())
         self.var_quality.trace_add("write", lambda *_: self._apply_live_filters())
         self._refresh_prefix_listbox()
-        self._log("Aplicação iniciada. Site: " + self.config.base_url)
+        self._log("Aplicação iniciada. Fontes: EZTV, Torrentio e APIBay")
         self._log("Pasta de destino: " + self.config.dest_dir)
         if self.config.open_filter:
             self._log("Filtro aberto ativo: " + self.config.open_filter)
@@ -216,11 +215,11 @@ class EZTVDownloaderApp:
         ttk.Label(hdr, text="EZTV Torrent Downloader", style="Header.TLabel").pack(side=tk.LEFT)
         ttk.Label(
             hdr,
-            text="Pesquisa por prefixo em eztvx.to e descarrega o .torrent mais atual",
+            text="Pesquisa automática por prefixo (EZTV, Torrentio e APIBay)",
             style="Subtle.TLabel",
         ).pack(side=tk.LEFT, padx=(12, 0), pady=(4, 0))
 
-        # Settings frame (Site + Destino)
+        # Settings frame (Destino + Qualidade)
         cfg_frame = ttk.LabelFrame(outer, text="Configuração", padding=8)
         cfg_frame.pack(fill=tk.X, pady=(0, 10))
         cfg_frame.columnconfigure(1, weight=1)
@@ -234,18 +233,15 @@ class EZTVDownloaderApp:
             row=0, column=3, padx=(6, 0), pady=3
         )
 
-        ttk.Label(cfg_frame, text="Site EZTV:").grid(row=1, column=0, sticky=tk.W, padx=(0, 8), pady=3)
-        site_row = ttk.Frame(cfg_frame)
-        site_row.grid(row=1, column=1, columnspan=3, sticky=tk.EW, pady=3)
-        site_row.columnconfigure(0, weight=1)
-        ttk.Entry(site_row, textvariable=self.var_base_url, width=32).pack(side=tk.LEFT, fill=tk.X, expand=True)
-        ttk.Label(site_row, text="Qualidade:").pack(side=tk.LEFT, padx=(14, 6))
+        ttk.Label(cfg_frame, text="Qualidade:").grid(row=1, column=0, sticky=tk.W, padx=(0, 8), pady=3)
+        quality_row = ttk.Frame(cfg_frame)
+        quality_row.grid(row=1, column=1, columnspan=3, sticky=tk.W, pady=3)
         ttk.Combobox(
-            site_row,
+            quality_row,
             textvariable=self.var_quality,
             values=QUALITY_OPTIONS,
             state="readonly",
-            width=12,
+            width=14,
         ).pack(side=tk.LEFT)
 
         # Main split pane (Left: Series Prefixes | Right: Results Table)
@@ -438,7 +434,6 @@ class EZTVDownloaderApp:
 
     def _save_config(self) -> None:
         self.config.dest_dir = self.var_dest_dir.get().strip() or DEFAULT_DEST_DIR
-        self.config.base_url = self.var_base_url.get().strip() or DEFAULT_BASE_URL
         self.config.quality_filter = self.var_quality.get().strip() or "Qualquer"
         self.config.open_filter = self.var_open_filter.get().strip()
         self.config.skip_downloaded = bool(self.var_skip_downloaded.get())

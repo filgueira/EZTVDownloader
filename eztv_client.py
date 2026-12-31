@@ -482,6 +482,195 @@ class EZTVClient:
 
         return candidates
 
+    @staticmethod
+    def _parse_prefix_target(prefix: str) -> tuple[Optional[int], Optional[int], bool]:
+        """
+        Extract (season, episode, is_partial_zero_ep) from a prefix.
+        E.g. 'Law and Order S21E01' -> (21, 1, False)
+             'FBI S07E0'            -> (7, None, True)
+             'Law and Order S21'    -> (21, None, False)
+             'Law and Order'        -> (None, None, False)
+        """
+        m_se = re.search(r"\bS(\d{1,2})E(\d{1,3})\b", prefix, flags=re.IGNORECASE)
+        if m_se:
+            s_num = int(m_se.group(1))
+            e_str = m_se.group(2)
+            if e_str == "0":
+                return s_num, None, True
+            return s_num, int(e_str), False
+        m_s = re.search(r"\bS(\d{1,2})\b", prefix, flags=re.IGNORECASE)
+        if m_s and m_s.group(1) != "0":
+            return int(m_s.group(1)), None, False
+        return None, None, False
+
+    def _fetch_tvmaze_season_episodes(self, show_name: str, season: int) -> list[int]:
+        try:
+            url = (
+                "https://api.tvmaze.com/singlesearch/shows?q="
+                + urllib.parse.quote(show_name)
+                + "&embed=episodes"
+            )
+            data = self._http_get_json(url)
+            if not isinstance(data, dict):
+                return []
+            episodes = (data.get("_embedded") or {}).get("episodes") or []
+            nums = sorted({
+                int(ep["number"])
+                for ep in episodes
+                if ep.get("season") == season and isinstance(ep.get("number"), int) and ep["number"] > 0
+            })
+            return nums
+        except Exception:
+            return []
+
+    @staticmethod
+    def _parse_torrentio_size(text: str) -> int:
+        m = re.search(r"💾\s*([\d.]+)\s*(TB|GB|MB|KB|B)\b", text, flags=re.IGNORECASE)
+        if not m:
+            return 0
+        val = float(m.group(1))
+        unit = m.group(2).upper()
+        mult = {"B": 1, "KB": 1024, "MB": 1024**2, "GB": 1024**3, "TB": 1024**4}.get(unit, 1)
+        return int(val * mult)
+
+    @staticmethod
+    def _parse_torrentio_seeds(text: str) -> int:
+        m = re.search(r"👤\s*(\d+)", text)
+        return int(m.group(1)) if m else 0
+
+    def _fetch_torrentio_episode(
+        self,
+        imdb_id: str,
+        season: int,
+        episode: int,
+        prefix: str,
+    ) -> list[TorrentItem]:
+        url = f"https://torrentio.strem.fun/stream/series/tt{imdb_id}:{season}:{episode}.json"
+        try:
+            data = self._http_get_json(url)
+        except Exception:
+            return []
+        streams = data.get("streams") or [] if isinstance(data, dict) else []
+        items: list[TorrentItem] = []
+        for st in streams:
+            h = str(st.get("infoHash") or "").strip().lower()
+            if not re.fullmatch(r"[0-9a-f]{40}", h):
+                continue
+            raw_title = str(st.get("title") or "")
+            title_line = raw_title.split("\n", 1)[0].strip()
+            hints = st.get("behaviorHints") or {}
+            filename = str(hints.get("filename") or "").strip() or title_line
+            if not (matches_prefix(title_line, prefix) or matches_prefix(filename, prefix)):
+                continue
+            items.append(
+                TorrentItem(
+                    id=h[:10],
+                    title=title_line or filename,
+                    filename=filename,
+                    info_hash=h,
+                    magnet_url=f"magnet:?xt=urn:btih:{h}",
+                    date_released_unix=0,
+                    size_bytes=self._parse_torrentio_size(raw_title),
+                    seeds=self._parse_torrentio_seeds(raw_title),
+                    peers=0,
+                    season=str(season),
+                    episode=str(episode),
+                    imdb_id=imdb_id,
+                    hash_is_reliable=True,
+                )
+            )
+        return items
+
+    def _search_torrentio(
+        self,
+        imdb_id: str,
+        show_name: str,
+        prefix: str,
+    ) -> list[TorrentItem]:
+        season, episode, is_partial_zero = self._parse_prefix_target(prefix)
+        if season is None:
+            return []
+
+        if episode is not None:
+            ep_list = [episode]
+        elif is_partial_zero:
+            ep_list = list(range(1, 10))
+        else:
+            ep_list = self._fetch_tvmaze_season_episodes(show_name, season)
+            if not ep_list:
+                ep_list = list(range(1, 25))
+
+        self._log(f"A consultar Torrentio (IMDb tt{imdb_id}, S{season:02d}, {len(ep_list)} episódio(s))...")
+        found: list[TorrentItem] = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            futures = [
+                pool.submit(self._fetch_torrentio_episode, imdb_id, season, ep, prefix)
+                for ep in ep_list
+            ]
+            for fut in concurrent.futures.as_completed(futures):
+                try:
+                    found.extend(fut.result())
+                except Exception:
+                    pass
+        return found
+
+    def _search_apibay(self, prefix: str) -> list[TorrentItem]:
+        query = normalize_text(prefix, strip_punct=True)
+        if not query:
+            return []
+        url = "https://apibay.org/q.php?q=" + urllib.parse.quote(query)
+        self._log(f"A consultar APIBay para '{query}'...")
+        try:
+            data = self._http_get_json(url)
+        except Exception as e:
+            self._log(f"Aviso APIBay: {e}")
+            return []
+        if not isinstance(data, list):
+            return []
+
+        items: list[TorrentItem] = []
+        for raw in data:
+            if not isinstance(raw, dict):
+                continue
+            tid = str(raw.get("id") or "0")
+            h = str(raw.get("info_hash") or "").strip().lower()
+            name = str(raw.get("name") or "").strip()
+            if tid == "0" or not re.fullmatch(r"[0-9a-f]{40}", h) or h == "0" * 40:
+                continue
+            if not matches_prefix(name, prefix):
+                continue
+            try:
+                size_bytes = int(raw.get("size") or 0)
+            except (ValueError, TypeError):
+                size_bytes = 0
+            try:
+                seeds = int(raw.get("seeders") or 0)
+            except (ValueError, TypeError):
+                seeds = 0
+            try:
+                peers = int(raw.get("leechers") or 0)
+            except (ValueError, TypeError):
+                peers = 0
+            try:
+                added = int(raw.get("added") or 0)
+            except (ValueError, TypeError):
+                added = 0
+            items.append(
+                TorrentItem(
+                    id=tid,
+                    title=name,
+                    filename=name,
+                    info_hash=h,
+                    magnet_url=f"magnet:?xt=urn:btih:{h}",
+                    date_released_unix=added,
+                    size_bytes=size_bytes,
+                    seeds=seeds,
+                    peers=peers,
+                    hash_is_reliable=True,
+                )
+            )
+        return items
+
     def fetch_rss(self, force: bool = False) -> tuple[list[TorrentItem], dict[str, str]]:
         """
         Fetch https://eztvx.to/ezrss.xml.
@@ -710,10 +899,33 @@ class EZTVClient:
                     if nk and nk not in rss_by_name:
                         rss_by_name[nk] = item
 
-        # 2. Resolve IMDb IDs for the show name and query EZTV API
+        # 2. Resolve IMDb IDs for the show name and query EZTV API + Torrentio + APIBay
         show_name = extract_show_name(prefix)
         self._log(f"A identificar série '{show_name}'...")
         imdb_candidates = self.lookup_imdb_ids(show_name)
+
+        def _merge_item(item: TorrentItem) -> None:
+            if not item.hash_is_reliable:
+                rss_match = rss_by_name.get(_name_key(item.filename)) or rss_by_name.get(_name_key(item.title))
+                if rss_match:
+                    item.info_hash = rss_match.info_hash
+                    item.magnet_url = rss_match.magnet_url or item.magnet_url
+                    item.torrent_url = rss_match.torrent_url or item.torrent_url
+                    item.hash_is_reliable = True
+
+            key = item.info_hash if item.hash_is_reliable else item.unique_key
+            existing = results_by_key.get(key)
+            if existing is None:
+                results_by_key[key] = item
+                return
+            if not existing.torrent_url and item.torrent_url:
+                existing.torrent_url = item.torrent_url
+            if existing.date_released_unix == 0 and item.date_released_unix > 0:
+                existing.date_released_unix = item.date_released_unix
+            if item.seeds > existing.seeds:
+                existing.seeds = item.seeds
+            if existing.size_bytes == 0 and item.size_bytes > 0:
+                existing.size_bytes = item.size_bytes
 
         if imdb_candidates:
             for cand_name, imdb_id in imdb_candidates[:4]:
@@ -726,27 +938,51 @@ class EZTVClient:
 
                 if matched:
                     for item in matched:
-                        if not item.hash_is_reliable:
-                            rss_match = rss_by_name.get(_name_key(item.filename)) or rss_by_name.get(_name_key(item.title))
-                            if rss_match:
-                                item.info_hash = rss_match.info_hash
-                                item.magnet_url = rss_match.magnet_url or item.magnet_url
-                                item.torrent_url = rss_match.torrent_url or item.torrent_url
-                                item.hash_is_reliable = True
-
-                        key = item.info_hash if item.hash_is_reliable else item.unique_key
-                        existing = results_by_key.get(key)
-                        if existing is None:
-                            results_by_key[key] = item
-                        else:
-                            # Merge enclosure URL if RSS had it
-                            if not item.torrent_url and existing.torrent_url:
-                                item.torrent_url = existing.torrent_url
-                            results_by_key[key] = item
-                    self._log(f"Encontrados {len(matched)} torrents em '{cand_name}'.")
+                        _merge_item(item)
+                    self._log(f"EZTV: encontrados {len(matched)} torrents em '{cand_name}'.")
                     break
+
+            # Query Torrentio with primary IMDb ID for complete season/episode coverage
+            primary_name, primary_imdb = imdb_candidates[0]
+            try:
+                t_items = self._search_torrentio(primary_imdb, show_name, prefix)
+                if t_items:
+                    for item in t_items:
+                        _merge_item(item)
+                    self._log(f"Torrentio: encontrados {len(t_items)} torrents em '{primary_name}'.")
+            except Exception as e:
+                self._log(f"Aviso Torrentio: {e}")
         else:
             self._log("Não foi possível obter IMDb ID; a procurar nos lançamentos recentes do EZTV...")
+
+        # Query APIBay as an additional public index
+        try:
+            ap_items = self._search_apibay(prefix)
+            if ap_items:
+                for item in ap_items:
+                    _merge_item(item)
+                self._log(f"APIBay: encontrados {len(ap_items)} torrents.")
+        except Exception as e:
+            self._log(f"Aviso APIBay: {e}")
+
+        # Upgrade any remaining unreliable EZTV items if Torrentio/APIBay found a reliable match with same name
+        reliable_by_name: dict[str, TorrentItem] = {}
+        for item in results_by_key.values():
+            if item.hash_is_reliable:
+                for raw_name in (item.title, item.filename):
+                    nk = _name_key(raw_name)
+                    if nk and nk not in reliable_by_name:
+                        reliable_by_name[nk] = item
+
+        upgraded_results: dict[str, TorrentItem] = {}
+        for key, item in results_by_key.items():
+            if not item.hash_is_reliable:
+                rel_match = reliable_by_name.get(_name_key(item.filename)) or reliable_by_name.get(_name_key(item.title))
+                if rel_match:
+                    # Drop the unreliable duplicate since the reliable item is already in results_by_key
+                    continue
+            upgraded_results[key] = item
+        results_by_key = upgraded_results
 
         # 3. Fallback: scan latest EZTV API pages if nothing found yet
         if not results_by_key:
@@ -770,7 +1006,7 @@ class EZTVClient:
 
         results = list(results_by_key.values())
 
-        # Sort by most recent release date descending, then season/episode, then seeds
+        # Sort by season/episode descending, then release date, then seeds
         def sort_key(it: TorrentItem):
             try:
                 s = int(it.season or 0)
@@ -780,7 +1016,12 @@ class EZTVClient:
                 ep = int(it.episode or 0)
             except ValueError:
                 ep = 0
-            return (it.date_released_unix, s, ep, it.seeds)
+            if s == 0 and ep == 0:
+                m = re.search(r"S(\d{1,2})(?:E(\d{1,3}))?", it.title, re.IGNORECASE)
+                if m:
+                    s = int(m.group(1))
+                    ep = int(m.group(2) or 0)
+            return (s, ep, it.date_released_unix, it.seeds)
 
         results.sort(key=sort_key, reverse=True)
 
